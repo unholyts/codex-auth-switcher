@@ -39,6 +39,19 @@ function Fail($Result, [string]$Name) {
 
 try {
     New-Item -ItemType Directory -Path $testCodexHome, $local -Force | Out-Null
+    $source = [IO.File]::ReadAllText($tool)
+    $start = $source.IndexOf('function Get-VerifiedCodexProcesses {')
+    $guard = $source.IndexOf('function Assert-CodexIdle {')
+    $stop = $source.IndexOf('function Get-DesktopTargets {')
+    $end = $source.IndexOf('function Save-CurrentAccount {')
+    if (-not (0 -lt $start -and $start -lt $guard -and $guard -lt $stop -and $stop -lt $end)) { throw 'Cannot isolate process handling' }
+    $mock = 'function Get-Process { if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA ''busy'')) { return ''mock-cli'' } }
+function Stop-CodexDesktop { Assert-CodexIdle; return $false }
+function Start-CodexDesktop { throw ''Unexpected app launch'' }'
+    $isolated = $source.Substring(0,$start) + $source.Substring($guard,$stop-$guard) + $mock + [Environment]::NewLine + $source.Substring($end)
+    if ($isolated -match 'CloseMainWindow|Start-Process|SendKeys|\.Kill\(') { throw 'Test isolation failed' }
+    $tool = Join-Path $root 'isolated.ps1'
+    [IO.File]::WriteAllText($tool,$isolated)
     New-Item -ItemType Directory -Path (Join-Path $testCodexHome 'sessions'), (Join-Path $testCodexHome 'skills') | Out-Null
     [IO.File]::WriteAllText((Join-Path $testCodexHome 'config.toml'), "model = `"fixture`"`r`n")
     [IO.File]::WriteAllText((Join-Path $testCodexHome 'history.jsonl'), '{"fixture":true}')
@@ -98,6 +111,18 @@ try {
     Pass (Run restore) 'restore'
     Assert ((Field account_id) -ceq 'acct_alpha') 'restore should return to Account 1'
 
+    $busy = Join-Path $local 'busy'
+    [IO.File]::WriteAllText($busy,'busy')
+    Fail (Run switch 'Account 2') 'CLI running'
+    Assert ((Field account_id) -ceq 'acct_alpha') 'busy CLI must block changes'
+    Remove-Item -LiteralPath $busy
+    foreach ($damage in @('missing','broken','empty')) {
+        if ($damage -eq 'missing') { Remove-Item -LiteralPath $authPath }
+        elseif ($damage -eq 'broken') { [IO.File]::WriteAllText($authPath,'{broken') }
+        else { [IO.File]::WriteAllText($authPath,'') }
+        Pass (Run restore) "restore $damage"
+        Assert ((Field account_id) -ceq 'acct_alpha') "restore $damage identity"
+    }
     $real, $link = (Join-Path $root 'real'), (Join-Path $root 'link')
     New-Item -ItemType Directory $real | Out-Null
     [IO.File]::Copy($authPath, (Join-Path $real 'auth.json'))
@@ -117,5 +142,11 @@ try {
 }
 finally {
     $env:CODEX_HOME, $env:LOCALAPPDATA, $env:CODEX_AUTH_SWITCHER_TEST_ALLOW_ELEVATED = $oldHome, $oldLocal, $oldElevated
-    if (Test-Path $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    if (Test-Path -LiteralPath $root) {
+        $resolved = (Resolve-Path -LiteralPath $root).Path
+        if ((Split-Path -Parent $resolved) -ne [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') -or (Split-Path -Leaf $resolved) -notmatch '^codex-auth-tests-[0-9a-f]{32}$') { throw 'Unexpected test directory' }
+        $junction = Join-Path $resolved 'link'
+        if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
 }

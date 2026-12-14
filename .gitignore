@@ -8,3 +8,8 @@ dist/
 # Editor and OS noise
 .DS_Store
 .vscode/
+
+*.bak
+*.tmp
+fixtures-*/
+process-update/

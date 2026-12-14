@@ -119,6 +119,11 @@ function Assert-FileBackedAuthentication {
         }
     }
 
+    Assert-NoReparsePoint $AuthPath
+    if ($Command -eq 'restore') {
+        if (Test-Path -LiteralPath $AuthPath -PathType Container) { throw 'Invalid auth path.' }
+        return
+    }
     if (-not (Test-Path -LiteralPath $AuthPath -PathType Leaf)) {
         throw "No file-backed Codex authentication was found at $AuthPath"
     }
@@ -161,7 +166,7 @@ function Unprotect-Bytes {
 function Write-AtomicBytes {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][byte[]]$Bytes,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes,
         [string]$AclSource
     )
 
@@ -295,94 +300,72 @@ function Find-ProfileByIdentity {
     return $null
 }
 
-function Test-IsPackagedCodexPath {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    $normalized = $Path.Replace('/', '\')
-    return $normalized.IndexOf(
-        '\WindowsApps\OpenAI.Codex_',
-        [StringComparison]::OrdinalIgnoreCase) -ge 0
+$script:DesktopPath = $null
+function Get-VerifiedCodexProcesses {
+    if (!$script:DesktopPath) {
+        $package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | Where-Object PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' | Select-Object -First 1
+        if (!$package -or !$package.InstallLocation) { throw 'Cannot verify Codex installation.' }
+        $script:DesktopPath = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
+    }
+    $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    foreach ($p in @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue)) {
+        if ($p.SessionId -ne $sid) { continue }
+        if (!$p.Path) { throw 'Cannot verify application path.' }
+        if ($p.Path -eq $script:DesktopPath) { $p }
+    }
 }
 
-function Get-VerifiedCodexProcesses {
-    $verified = @()
-    foreach ($process in @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue)) {
-        try {
-            $path = $process.Path
-        }
-        catch {
-            $process.Dispose()
-            throw 'A running ChatGPT process could not be identified safely. Close Codex manually and retry.'
-        }
+function Assert-CodexIdle {
+    if (@(Get-Process -Name codex -ErrorAction SilentlyContinue).Count) {
+        throw 'Codex CLI or app server is still running. Close it and retry.'
+    }
+}
 
-        if ([string]::IsNullOrWhiteSpace($path)) {
-            $process.Dispose()
-            throw 'A running ChatGPT process had no verifiable executable path. Close Codex manually and retry.'
-        }
-
-        if (Test-IsPackagedCodexPath $path) {
-            $verified += $process
-        }
-        else {
-            $process.Dispose()
+function Get-DesktopTargets {
+    $desktop = @(Get-VerifiedCodexProcesses)
+    $servers = @()
+    $cli = @(Get-Process -Name codex -ErrorAction SilentlyContinue)
+    if ($cli.Count) {
+        $rows = @(Get-CimInstance Win32_Process -Filter "Name='codex.exe'" -ErrorAction Stop)
+        $expected = Join-Path (Split-Path -Parent $script:DesktopPath) 'resources\codex.exe'
+        foreach ($p in $cli) {
+            if ($p.HasExited) { continue }
+            $row = $rows | Where-Object ProcessId -eq $p.Id | Select-Object -First 1
+            if (!$row -or $p.Path -ne $expected) { throw 'Separate Codex CLI detected. Close it before switching.' }
+            $parent = $desktop | Where-Object Id -eq $row.ParentProcessId | Select-Object -First 1
+            if (!$parent -or $parent.SessionId -ne $p.SessionId -or $parent.StartTime -gt $p.StartTime) {
+                throw 'Independent Codex process detected. Close it before switching.'
+            }
+            $servers += $p
         }
     }
-
-    return @($verified)
+    $desktop | Sort-Object StartTime
+    $servers
 }
 
 function Stop-CodexDesktop {
-    $initial = @(Get-VerifiedCodexProcesses)
-    $wasRunning = $initial.Count -gt 0
+    $targets = @(Get-DesktopTargets)
+    if (!$targets.Count) { return $false }
     try {
-        $mainWindows = @($initial | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
-        if ($wasRunning -and $mainWindows.Count -eq 0) {
-            throw 'Codex has no closable main window. Close it manually and retry; credentials were not changed.'
+        # Retain handles before shutting down the main process. Do not kill by name.
+        foreach ($p in $targets) {
+            if (!$p.HasExited) { $null = $p.Handle }
         }
-
-        foreach ($process in $mainWindows) {
-            if (-not $process.CloseMainWindow()) {
-                throw 'Codex could not be closed gracefully. Close it manually and retry; credentials were not changed.'
+        foreach ($p in $targets) {
+            if (!$p.HasExited) {
+                try { $p.Kill() } catch { if (!$p.HasExited) { throw } }
             }
         }
-
-        $deadline = [DateTime]::UtcNow.AddSeconds(10)
-        do {
-            $remaining = @($initial | Where-Object { -not $_.HasExited })
-            if ($remaining.Count -eq 0) {
-                break
-            }
-            Start-Sleep -Milliseconds 200
-        } while ([DateTime]::UtcNow -lt $deadline)
-
-        if (@($initial | Where-Object { -not $_.HasExited }).Count -gt 0) {
-            throw 'Codex did not close within 10 seconds. Credentials were not changed.'
+        foreach ($p in $targets) {
+            if (!$p.WaitForExit(5000)) { throw 'Codex did not exit. Switch cancelled.' }
         }
+        Start-Sleep -Milliseconds 500
+        if (@(Get-VerifiedCodexProcesses).Count) { throw 'Codex restarted. Switch cancelled.' }
+        Assert-CodexIdle
+        return $true
+    } finally {
+        foreach ($p in $targets) { $p.Dispose() }
     }
-    finally {
-        foreach ($process in $initial) {
-            $process.Dispose()
-        }
-    }
-
-    $emptyScans = 0
-    while ($emptyScans -lt 3) {
-        $late = @(Get-VerifiedCodexProcesses)
-        try {
-            if ($late.Count -gt 0) {
-                throw 'Codex restarted during shutdown verification. Close it manually and retry; credentials were not changed.'
-            }
-            $emptyScans++
-        }
-        finally {
-            foreach ($process in $late) {
-                $process.Dispose()
-            }
-        }
-        Start-Sleep -Milliseconds 200
-    }
-
-    return $wasRunning
 }
 
 function Start-CodexDesktop {
@@ -479,11 +462,13 @@ function Show-Accounts {
         return
     }
 
+    $number = 0
     foreach ($file in $files) {
+        $number++
         $plain = [byte[]](Read-ProtectedBytes $file.FullName)
         try {
             $marker = if ((Get-RequiredAuthIdentity $plain) -ceq $currentIdentity) { '*' } else { ' ' }
-            Write-Host ("{0} {1}" -f $marker, (Get-ProfileLabel $file))
+            Write-Host ("{0} {1}. {2}" -f $marker, $number, (Get-ProfileLabel $file))
         }
         finally {
             Clear-Bytes $plain
@@ -495,9 +480,10 @@ function Set-ActiveAuth {
     param(
         [Parameter(Mandatory = $true)][string]$AuthPath,
         [Parameter(Mandatory = $true)][byte[]]$TargetBytes,
-        [Parameter(Mandatory = $true)][byte[]]$RollbackBytes
+        [AllowNull()][AllowEmptyCollection()][byte[]]$RollbackBytes
     )
 
+    Assert-CodexIdle
     $expectedIdentity = Get-RequiredAuthIdentity $TargetBytes
     $replaced = $false
     try {
@@ -594,12 +580,26 @@ function Restore-Account {
         $null = Get-RequiredAuthIdentity $rollbackBytes
         $wasRunning = Stop-CodexDesktop
         try {
-            $currentBytes = [IO.File]::ReadAllBytes($AuthPath)
+            $currentBytes = $null
             try {
-                $currentIdentity = Get-RequiredAuthIdentity $currentBytes
-                $currentProfile = Find-ProfileByIdentity -AccountsRoot $AccountsRoot -Identity $currentIdentity
-                if (-not [string]::IsNullOrWhiteSpace($currentProfile)) {
-                    Save-ProtectedBytes -Path $currentProfile -PlainBytes $currentBytes
+                Assert-NoReparsePoint $AuthPath
+                if (Test-Path -LiteralPath $AuthPath -PathType Leaf) {
+                    $currentBytes = [IO.File]::ReadAllBytes($AuthPath)
+                    $currentIdentity = $null
+                    try { $currentIdentity = Get-RequiredAuthIdentity $currentBytes }
+                    catch {
+                        try {
+                            $parsed = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($currentBytes)) -ErrorAction Stop
+                            $validJson = $null -ne $parsed
+                        } catch { $validJson = $false }
+                        if ($validJson) { throw 'Unrecognized login format. Use normal sign-in.' }
+                        Write-Warning 'Damaged JSON. Restoring the previous encrypted snapshot.'
+                    }
+                    if ($currentIdentity) {
+                        $currentProfile = Find-ProfileByIdentity -AccountsRoot $AccountsRoot -Identity $currentIdentity
+                        if (-not $currentProfile) { throw 'Save the active account before restoring.' }
+                        Save-ProtectedBytes -Path $currentProfile -PlainBytes $currentBytes
+                    }
                 }
                 Set-ActiveAuth -AuthPath $AuthPath -TargetBytes $rollbackBytes -RollbackBytes $currentBytes
             }
@@ -618,6 +618,34 @@ function Restore-Account {
     }
 
     Write-Host 'Restored the previous account snapshot.'
+}
+
+function Resolve-SavedLabel {
+    param([string]$Root, [string]$Selector)
+    if ($Selector -match '^[0-9]+$') {
+        $items = @(Get-ProfileFiles $Root)
+        $index = 0
+        if (![int]::TryParse($Selector,[ref]$index) -or $index -lt 1 -or $index -gt $items.Count) {
+            throw 'Invalid account number. Run codex-auth list.'
+        }
+        return Get-ProfileLabel $items[$index-1]
+    }
+    if ($Selector.StartsWith('@')) { $Selector = $Selector.Substring(1) }
+    Assert-ValidLabel $Selector
+    return $Selector
+}
+
+function Remove-SavedProfile {
+    param([string]$Root, [string]$Selector)
+    $name = Resolve-SavedLabel $Root $Selector
+    $path = Get-ProfilePath $Root $name
+    Assert-NoReparsePoint $path
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Profile not found.' }
+    $reply = Read-Host "Delete saved profile '$name' only? Active login and rollback stay unchanged. [y/N]"
+    if ($reply -notin @('y','yes')) { Write-Host 'Cancelled.'; return }
+    Assert-NoReparsePoint $path
+    Remove-Item -LiteralPath $path -ErrorAction Stop
+    Write-Host "Removed profile '$name'. Run codex-auth list to see updated numbers."
 }
 
 function Invoke-InteractivePicker {
@@ -710,9 +738,14 @@ function Invoke-Main {
             }
             'switch' {
                 if ([string]::IsNullOrWhiteSpace($Label)) {
-                    throw 'Usage: codex-auth switch <label>'
+                    throw 'Usage: codex-auth switch <number-or-label>'
                 }
+                $Label = Resolve-SavedLabel $accountsRoot $Label
                 Switch-Account -AccountsRoot $accountsRoot -AuthPath $authPath -RollbackPath $rollbackPath -ProfileLabel $Label
+            }
+            { $_ -in @('remove','delete') } {
+                if ([string]::IsNullOrWhiteSpace($Label)) { throw 'Usage: codex-auth remove <number-or-label>' }
+                Remove-SavedProfile $accountsRoot $Label
             }
             'restore' {
                 if (-not [string]::IsNullOrWhiteSpace($Label)) {
@@ -721,7 +754,7 @@ function Invoke-Main {
                 Restore-Account -AccountsRoot $accountsRoot -AuthPath $authPath -RollbackPath $rollbackPath
             }
             default {
-                throw 'Usage: codex-auth [save <label> | list | switch <label> | restore]'
+                throw 'Usage: codex-auth [save <label> | list | switch <number-or-label> | remove <number-or-label> | restore]'
             }
         }
     }

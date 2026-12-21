@@ -8,9 +8,13 @@ Switch between your own Codex Desktop accounts by name or number. This fork of [
 
 Requires Windows 10/11, Windows PowerShell 5.1, the Microsoft Store app and file-based ChatGPT sign-in. Run as a regular user.
 
-1. Download and extract this repository. Add its `bin` folder to your user PATH and open a new terminal. Alternatively, run `.\codex-auth.cmd` from the repository root.
-2. Sign in to Codex and run `codex-auth save Main`.
-3. Sign in to another account and run `codex-auth save Second`. Signing out may invalidate a saved login. If prompted, sign in again and save under the same name.
+1. Clone this repository or download and extract the ZIP to a folder you want to keep.
+2. Open CMD in the repository folder and run `install.cmd`. It adds the repository's `bin` folder to your user PATH without administrator rights. You can also double-click `install.cmd` in Explorer.
+3. Open a new CMD window from the Start menu and run `codex-auth list`. You can now use `codex-auth` from any directory. If you use Windows Terminal, close it completely before reopening it so it picks up the new PATH.
+4. Sign in to Codex and run `codex-auth save Main`.
+5. Sign in to another account and run `codex-auth save Second`. Signing out may invalidate a saved login. If prompted, sign in again and save under the same name.
+
+The PATH entry points to this checkout. If you move or remove the folder, remove its old `bin` entry from your user PATH. Run `install.cmd` from the new location after moving it. To use the switcher without changing PATH, run `.\codex-auth.cmd` from the repository root.
 
 | Command | Action |
 | --- | --- |
